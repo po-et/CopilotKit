@@ -1,0 +1,119 @@
+diff --git a/packages/runtime-go/README.md b/packages/runtime-go/README.md
+index 7aa1b543e747521d1ffecfa837b10636125354a5..66f0b78eff3fee84d19090766c89b0e53741e0c4 100644
+--- a/packages/runtime-go/README.md
++++ b/packages/runtime-go/README.md
+@@ -301,7 +301,9 @@ Agents can implement the optional `DescribedAgent` interface with
+ `Description() string`. Discovery exposes that text to the frontend.
+ Agents that implement only `Run` have an empty description.
+ A successful run must emit `RUN_FINISHED`.
+-EOF without a terminal event produces `RUN_ERROR` with code `INCOMPLETE_STREAM`.
++`HTTPAgent` stops reading on a complete `data: [DONE]` frame without waiting for EOF.
++If the stream ends at `[DONE]` or EOF without a terminal event, the runtime emits
++`RUN_ERROR` with code `INCOMPLETE_STREAM`.
+ 
+ The runtime renews the thread lock during startup and execution. Lock loss
+ cancels the agent. Transient gateway failures replay the same event IDs without
+diff --git a/packages/runtime-go/run.go b/packages/runtime-go/run.go
+index aa3242660c8ee18907fbb67b4870c12396358415..0c15e8a0837866efec8f095da59ce33448b6df55 100644
+--- a/packages/runtime-go/run.go
++++ b/packages/runtime-go/run.go
+@@ -53,6 +53,7 @@ func (a *HTTPAgent) Run(ctx context.Context, input map[string]any, emit func(Eve
+ 	scanner := bufio.NewScanner(res.Body)
+ 	scanner.Buffer(make([]byte, 4096), 4<<20)
+ 	var lines []string
++	done := false
+ 	flush := func() error {
+ 		if len(lines) == 0 {
+ 			return nil
+@@ -60,6 +61,7 @@ func (a *HTTPAgent) Run(ctx context.Context, input map[string]any, emit func(Eve
+ 		raw := strings.Join(lines, "\n")
+ 		lines = nil
+ 		if raw == "[DONE]" {
++			done = true
+ 			return nil
+ 		}
+ 		var event Event
+@@ -74,7 +76,7 @@ func (a *HTTPAgent) Run(ctx context.Context, input map[string]any, emit func(Eve
+ 	for scanner.Scan() {
+ 		line := scanner.Text()
+ 		if line == "" {
+-			if e := flush(); e != nil {
++			if e := flush(); e != nil || done {
+ 				return e
+ 			}
+ 		} else if strings.HasPrefix(line, "data:") {
+diff --git a/packages/runtime-go/runtime_test.go b/packages/runtime-go/runtime_test.go
+index a9105ede2a8a3938c12c4e46db060499b7e21f6d..fdb9091d9bb64d5fa7a69466b86639aa8a559563 100644
+--- a/packages/runtime-go/runtime_test.go
++++ b/packages/runtime-go/runtime_test.go
+@@ -7,6 +7,7 @@ import (
+ 	"net/http/httptest"
+ 	"strings"
+ 	"testing"
++	"time"
+ )
+ 
+ func TestHTTPAgentPreservesUnknownFieldsAndMultilineSSE(t *testing.T) {
+@@ -22,6 +23,37 @@ func TestHTTPAgentPreservesUnknownFieldsAndMultilineSSE(t *testing.T) {
+ 	}
+ }
+ 
++func TestHTTPAgentReturnsOnDoneBeforeEOF(t *testing.T) {
++	disconnected := make(chan struct{})
++	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		w.Header().Set("Content-Type", "text/event-stream")
++		w.Write([]byte("data: {\"type\":\"RUN_STARTED\"}\n\ndata: [DONE]\n\n"))
++		w.(http.Flusher).Flush()
++		<-r.Context().Done()
++		close(disconnected)
++	}))
++	defer server.Close()
++
++	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
++	defer cancel()
++	var events []Event
++	err := (&HTTPAgent{URL: server.URL}).Run(ctx, map[string]any{}, func(e Event) error {
++		events = append(events, e)
++		return nil
++	})
++	if err != nil {
++		t.Fatalf("Run after [DONE]: %v", err)
++	}
++	if len(events) != 1 || events[0]["type"] != "RUN_STARTED" {
++		t.Fatalf("unexpected events: %v", events)
++	}
++	select {
++	case <-disconnected:
++	case <-ctx.Done():
++		t.Fatal("upstream connection still open after [DONE]")
++	}
++}
++
+ func TestMemoryOmittedPolicyDelegatesToPlatformWithTrustedIdentity(t *testing.T) {
+ 	calls := 0
+ 	platform := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+diff --git a/tools/runtime-conformance/REGRESSIONS.md b/tools/runtime-conformance/REGRESSIONS.md
+index 525e4b7ec57f3eb5db26a9e5aa674dc477a6ebcf..7fb27011163809bb1693ada083ffac239992fe9c 100644
+--- a/tools/runtime-conformance/REGRESSIONS.md
++++ b/tools/runtime-conformance/REGRESSIONS.md
+@@ -1,5 +1,20 @@
+ # Shared regression evidence
+ 
++## Go HTTP agent stream completion
++
++Baseline is `922acb9a4d4d6708f43b92ede3b5a38c340d8671`.
++The native test `TestHTTPAgentReturnsOnDoneBeforeEOF` flushes a run start and
++a complete `data: [DONE]` frame, then waits for the client to close the connection.
++The shared event fixture sends JSON events and cannot send this transport marker.
++
++```sh
++pnpm nx exec --projects=runtime-go -- go -C "$PWD/packages/runtime-go" test -run '^TestHTTPAgent' -v .
++```
++
++On the baseline, the multiline test passed but the new case failed with
++`Run after [DONE]: context deadline exceeded`. The Go reader now returns on
++the marker and closes the response. Both tests pass using a loopback HTTP server.
++
+ ## Agent event identity
+ 
+ Baseline: `d6de4ddd0f4ad09f4d0d07312cd07b945b519b54`.

@@ -1,0 +1,113 @@
+name: Check HTTPAgent SSE boundary green
+on:
+  push:
+    branches: ['verify/go-http-done-green']
+permissions:
+  contents: read
+env:
+  NX_DAEMON: "false"
+  NX_NO_CLOUD: "true"
+  NX_TUI: "false"
+  NX_INTERACTIVE: "false"
+  NX_SKIP_NX_CACHE: "true"
+  CI: "true"
+jobs:
+  go:
+    if: github.repository == 'po-et/CopilotKit'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          clean: false
+          fetch-depth: 3
+          persist-credentials: false
+          sparse-checkout: |
+            packages/runtime-go
+            .github
+            patches
+            tools/runtime-conformance
+      - name: Verify exact source tree
+        run: |
+          cp .github/check-http.diff "$RUNNER_TEMP/change.diff"
+          git switch --detach HEAD^
+          git apply --index "$RUNNER_TEMP/change.diff"
+          git diff --cached --stat
+          git rev-parse HEAD
+          git write-tree
+          test "$(git write-tree)" = '9750607678f2bc943b1a8f0dd763feadb5b396a4'
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '22.x'
+          package-manager-cache: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: packages/runtime-go/go.mod
+          cache: false
+      - name: Install only clean-runner tooling for the Go workspace project
+        run: |
+          pnpm install --frozen-lockfile --ignore-scripts --filter CopilotKit --filter @copilotkit/runtime-go
+          go -C packages/runtime-go mod download
+      - name: Run regression, race suite, vet, formatting and build against the submitted tree
+        run: |
+          pnpm nx exec --projects=runtime-go -- go -C "$PWD/packages/runtime-go" test -run '^TestHTTPAgent' -v -count=3 .
+          pnpm nx run-many -t test,lint,build -p runtime-go
+          git diff --exit-code
+          test "$(git write-tree)" = '9750607678f2bc943b1a8f0dd763feadb5b396a4'
+      - name: Additional transport and finalization controls on the runner only
+        run: |
+          cat > packages/runtime-go/transport_probe_test.go <<'GO'
+          package runtime
+          
+          import (
+              "context"
+              "errors"
+              "io"
+              "net/http"
+              "net/http/httptest"
+              "testing"
+              "time"
+          )
+          func TestProbeTransportBoundary(t *testing.T) {
+              for _, tc := range []struct{name, chunk string; callback, invalid, incomplete bool}{
+                  {"trailing_error_after_marker", "data: {\"type\":\"RUN_FINISHED\"}\n\ndata: [DONE]\n\ndata: not-json\n\n",false,false,false},
+                  {"no_marker_still_validates", "data: {\"type\":\"RUN_FINISHED\"}\n\ndata: not-json\n\n",false,true,false},
+                  {"callback_error", "data: {\"type\":\"RUN_STARTED\"}\n\ndata: [DONE]\n\n",true,false,false},
+                  {"no_terminal", "data: {\"type\":\"RUN_STARTED\"}\n\ndata: [DONE]\n\n",false,false,true},
+              } {
+                  t.Run(tc.name,func(t *testing.T){
+                      server:=httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter,r *http.Request){
+                          w.Header().Set("Content-Type","text/event-stream")
+                          io.WriteString(w,tc.chunk)
+                      }))
+                      defer server.Close()
+                      var finalizer eventFinalizer
+                      ctx,cancel:=context.WithTimeout(t.Context(),5*time.Second)
+                      defer cancel()
+                      n:=0
+                      err:=(&HTTPAgent{URL:server.URL}).Run(ctx,map[string]any{},func(e Event)error{
+                          n++
+                          if tc.callback {return io.EOF}
+                          finalizer.observe(e)
+                          return nil
+                      })
+                      if n!=1 {t.Fatalf("unexpected count: %d",n)}
+                      if tc.callback {
+                          if !errors.Is(err,io.EOF) {t.Fatalf("callback lost: %v",err)}
+                          return
+                      }
+                      if tc.invalid {
+                          if err==nil || err.Error()!="Invalid AG-UI event JSON" {t.Fatalf("parse error lost: %v",err)}
+                          return
+                      }
+                      if err!=nil {t.Fatal(err)}
+                      end:=finalizer.finish(err,false)
+                      if tc.incomplete {
+                          if len(end)!=1 || end[0]["type"]!="RUN_ERROR" || end[0]["code"]!="INCOMPLETE_STREAM"{t.Fatalf("unexpected finalizer events: %v",end)}
+                      } else if len(end)!=0 {t.Fatalf("unexpected trailing events: %v",end)}
+                  })
+              }
+          }
+          GO
+          pnpm nx exec --projects=runtime-go -- go -C "$PWD/packages/runtime-go" test -v -run '^TestProbeTransportBoundary$' .
