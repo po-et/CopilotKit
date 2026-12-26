@@ -1,0 +1,60 @@
+name: Check HTTPAgent SSE boundary sockets
+on:
+  push:
+    branches: ['verify/go-http-done-sockets']
+permissions:
+  contents: read
+env:
+  NX_DAEMON: "false"
+  NX_NO_CLOUD: "true"
+  NX_TUI: "false"
+  NX_INTERACTIVE: "false"
+  NX_SKIP_NX_CACHE: "true"
+  CI: "true"
+jobs:
+  go:
+    if: github.repository == 'po-et/CopilotKit'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 28
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          clean: false
+          fetch-depth: 3
+          persist-credentials: false
+          sparse-checkout: |
+            packages
+            .github
+            patches
+            tools/runtime-conformance
+            scripts
+      - name: Verify exact source tree
+        run: |
+          cp .github/check-http.diff "$RUNNER_TEMP/change.diff"
+          git switch --detach HEAD^
+          git apply --index "$RUNNER_TEMP/change.diff"
+          git diff --cached --stat
+          git rev-parse HEAD
+          git write-tree
+          test "$(git write-tree)" = '9750607678f2bc943b1a8f0dd763feadb5b396a4'
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '22.x'
+          package-manager-cache: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: packages/runtime-go/go.mod
+          cache: false
+      - name: Install dependencies for the Go socket suite on the runner
+        run: |
+          pnpm install --frozen-lockfile --filter CopilotKit --filter @copilotkit/runtime-go --filter runtime-conformance...
+          go -C packages/runtime-go mod download
+      - name: Build the frontend contract dependencies
+        run: pnpm nx run-many -t build -p @copilotkit/runtime,@copilotkit/core --parallel=1
+      - name: Validate shared harness
+        run: pnpm nx run-many -t test,lint -p runtime-conformance
+      - name: Build the real Go platform driver
+        run: pnpm nx exec --projects=runtime-go -- go -C "$PWD/packages/runtime-go" build -o "$RUNNER_TEMP/runtime-go-conformance" ./cmd/conformance
+      - name: Exercise the Go driver with the shared socket suite
+        run: pnpm nx run runtime-conformance:conformance -- -- "$RUNNER_TEMP/runtime-go-conformance"
