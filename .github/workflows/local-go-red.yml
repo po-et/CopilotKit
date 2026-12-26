@@ -1,0 +1,56 @@
+name: Check HTTPAgent SSE boundary red
+on:
+  push:
+    branches: ['verify/go-http-done-red']
+permissions:
+  contents: read
+env:
+  NX_DAEMON: "false"
+  NX_NO_CLOUD: "true"
+  NX_TUI: "false"
+  NX_INTERACTIVE: "false"
+  NX_SKIP_NX_CACHE: "true"
+  CI: "true"
+jobs:
+  go:
+    if: github.repository == 'po-et/CopilotKit'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          clean: false
+          fetch-depth: 3
+          persist-credentials: false
+          sparse-checkout: |
+            packages/runtime-go
+            .github/workflows
+            tools/runtime-conformance
+      - name: Verify exact source tree
+        run: |
+          git switch --detach HEAD^
+          git rev-parse HEAD 'HEAD^{tree}'
+          git diff --stat HEAD^ HEAD
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '22.x'
+          package-manager-cache: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: packages/runtime-go/go.mod
+          cache: false
+      - name: Install only clean-runner tooling for the Go workspace project
+        run: |
+          npm install --prefix "$RUNNER_TEMP/runner-tools" --ignore-scripts --no-audit --no-fund nx@22.7.5 pnpm@10.33.4
+          ln -s "$RUNNER_TEMP/runner-tools/node_modules" node_modules
+          echo "$RUNNER_TEMP/runner-tools/node_modules/.bin" >> "$GITHUB_PATH"
+          go -C packages/runtime-go mod download
+      - name: Compare public Run with ordinary EOF and a held-open response
+        run: |
+          git diff --exit-code HEAD^ HEAD -- packages/runtime-go/run.go
+          result=0
+          set -o pipefail
+          pnpm nx exec --projects=runtime-go -- go -C "$PWD/packages/runtime-go" test -v -timeout 40s -run '^TestHTTPAgent' . | tee "$RUNNER_TEMP/old.log" || result=$?
+          test "$result" != 0
+          grep -F -- '--- PASS: TestHTTPAgentPreservesUnknownFieldsAndMultilineSSE' "$RUNNER_TEMP/old.log"
+          grep -F 'Run after [DONE]: context deadline exceeded' "$RUNNER_TEMP/old.log"
