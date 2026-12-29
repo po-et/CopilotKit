@@ -1,0 +1,191 @@
+name: Validate range before MCP dispatch
+on:
+  push:
+    branches: ['verify/go-mcp-numbers-final']
+permissions:
+  contents: read
+env:
+  NX_DAEMON: "false"
+  NX_NO_CLOUD: "true"
+  NX_TUI: "false"
+  NX_INTERACTIVE: "false"
+  NX_SKIP_NX_CACHE: "true"
+  CI: "true"
+jobs:
+  go:
+    if: github.repository == 'po-et/CopilotKit'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 28
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          clean: false
+          fetch-depth: 3
+          persist-credentials: false
+          sparse-checkout: |
+            packages
+            .github
+            patches
+            tools/runtime-conformance
+            scripts
+      - name: Verify exact source tree
+        run: |
+          cp .github/check-http.diff "$RUNNER_TEMP/change.diff"
+          git switch --detach HEAD^
+          git apply --index "$RUNNER_TEMP/change.diff"
+          git diff --cached --stat
+          git rev-parse HEAD
+          git write-tree
+          test "$(git write-tree)" = '869dcecb507a310b5c706d065b80e82b4df1a87f'
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '22.x'
+          package-manager-cache: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: packages/runtime-go/go.mod
+          cache: false
+      - name: Install dependencies for the Go socket suite on the runner
+        run: |
+          pnpm install --frozen-lockfile --filter CopilotKit --filter @copilotkit/runtime-go --filter runtime-conformance...
+          go -C packages/runtime-go mod download
+      - name: Verify Go package, formatting and race suite
+        run: |
+          pnpm nx run-many -t test,lint,build -p runtime-go
+          git diff --exit-code
+          test "$(git write-tree)" = '869dcecb507a310b5c706d065b80e82b4df1a87f'
+      - name: Build the frontend contract dependencies
+        run: pnpm nx run-many -t build -p @copilotkit/runtime,@copilotkit/core --parallel=1
+      - name: Validate shared harness
+        run: pnpm nx run-many -t test,lint -p runtime-conformance
+      - name: Build the real Go platform driver
+        run: pnpm nx exec --projects=runtime-go -- go -C "$PWD/packages/runtime-go" build -o "$RUNNER_TEMP/runtime-go-conformance" ./cmd/conformance
+      - name: Exercise the Go driver with the shared socket suite
+        run: pnpm nx run runtime-conformance:conformance -- -- "$RUNNER_TEMP/runtime-go-conformance"
+      - name: Drive a loopback HTTP agent through the public Go runtime
+        run: |
+          cat > packages/runtime-go/argument_wire_probe_test.go <<'GO'
+          package runtime
+          
+          import (
+           "context"
+           "encoding/json"
+           "fmt"
+           "io"
+           "net/http"
+           "net/http/httptest"
+           "strings"
+           "testing"
+           "time"
+          
+           "github.com/gorilla/websocket"
+          )
+          
+          func TestPublicAgentMCPWire(t *testing.T) {
+           for _,tc:=range []struct{name, args string; valid bool}{
+            {"small", `{"order_id":12345}`, true},
+            {"large", `{"order_id":9007199254740993}`, true},
+            {"nested", `{"filter":[{"order_id":9223372036854775807}]}`, true},
+            {"overflow", `{"filter":[{"order_id":1e309}]}`,false},
+            {"shadow_overflow", `{"id":1e309,"id":4}`,false},
+            {"duplicate", `{"id":1,"id":9007199254740993}`,true},
+            {"trailing", `{"order_id":3}{}`, false},
+            {"array", `[1,2]`, false},
+            {"empty", "", true},
+           }{
+            t.Run(tc.name,func(t *testing.T){
+             calls:=make(chan string,2)
+             complete:=make(chan struct{},1)
+             invalid:=make(chan struct{},1)
+             upstream:=httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter,r *http.Request){
+              var req struct{Method string;ID int;Params struct{Name string;Arguments json.RawMessage}}
+              if err:=json.NewDecoder(r.Body).Decode(&req); err!=nil {t.Error(err);return}
+              var result string
+              switch req.Method{
+              case "initialize":
+               result=`{"protocolVersion":"2025-03-26","capabilities":{"tools":{}},"serverInfo":{"name":"orders","version":"1"}}`
+              case "notifications/initialized":
+               w.WriteHeader(202);return
+              case "tools/list":
+               result=`{"tools":[{"name":"lookup","inputSchema":{"type":"object","properties":{"order_id":{"type":"integer"}}},"_meta":{"ui":{"resourceUri":"ui://orders/detail"}}}]}`
+              case "tools/call":
+               if req.Params.Name!="lookup" {t.Errorf("unexpected name %q",req.Params.Name)}
+               calls<-string(req.Params.Arguments)
+               result=`{"content":[{"type":"text","text":"ok"}]}`
+              default:
+               t.Errorf("unexpected method %s",req.Method);return
+              }
+              w.Header().Set("Content-Type","application/json")
+              fmt.Fprintf(w,`{"jsonrpc":"2.0","id":%d,"result":%s}`,req.ID,result)
+             }))
+             defer upstream.Close()
+          
+             agent:=httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request){
+              b,err:=io.ReadAll(r.Body);if err!=nil||!strings.Contains(string(b),"lookup") {t.Error("discovered tool not forwarded");return}
+              w.Header().Set("Content-Type","text/event-stream")
+              n:=len(tc.args)/2
+              for _,event:=range []Event{
+               {"type":"RUN_STARTED","runId":"run","threadId":"thread"},
+               {"type":"TOOL_CALL_START","toolCallId":"call-1","toolCallName":"lookup"},
+               {"type":"TOOL_CALL_ARGS","toolCallId":"call-1","delta":tc.args[:n]},
+               {"type":"TOOL_CALL_ARGS","toolCallId":"call-1","delta":tc.args[n:]},
+               {"type":"TOOL_CALL_END","toolCallId":"call-1"},
+               {"type":"RUN_FINISHED","runId":"run","threadId":"thread"},
+              }{
+               raw,_:=json.Marshal(event)
+               fmt.Fprintf(w,"data: %s\n\n",raw)
+              }
+             }))
+             defer agent.Close()
+             url:=socketFixture(t,func(conn *websocket.Conn,frame []any){
+              acknowledge(conn,frame)
+              if frame[3]!="event"{return}
+              ev:=object(frame[4])
+              switch ev["type"]{
+              case "RUN_FINISHED":complete<-struct{}{}
+              case "TOOL_CALL_RESULT":if strings.Contains(str(ev["content"]),"Invalid MCP tool arguments"){invalid<-struct{}{}}
+              }
+             })
+             platform:=httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter,r *http.Request){
+              io.WriteString(w,`{"threadId":"thread","runId":"run","joinToken":"fixture","messages":[],"thread":{"id":"thread","agentId":"default"}}`)
+             }))
+             defer platform.Close()
+             rt,err:=New(Config{
+              APIKey:"fixture",APIURL:platform.URL,RunnerURL:url,TelemetryDisabled:true,
+              IdentifyUser:func(*http.Request)(User,error){return User{ID:"user",Name:"Example"},nil},
+              Agents:map[string]Agent{"default":&HTTPAgent{URL:agent.URL}},
+              MCPApps:&MCPAppsConfig{Servers:[]MCPServer{{Type:"http",URL:upstream.URL}}},
+             })
+             if err!=nil{t.Fatal(err)}
+             defer rt.Close()
+             ctx,cancel:=context.WithTimeout(t.Context(),10*time.Second)
+             defer cancel()
+             rec:=httptest.NewRecorder()
+             rt.ServeHTTP(rec,httptest.NewRequest(http.MethodPost,"/copilotkit/agent/default/run",strings.NewReader(`{"threadId":"thread","runId":"run","messages":[]}`)).WithContext(ctx))
+             if rec.Code!=200{t.Fatalf("run status %d",rec.Code)}
+             select{case <-complete:case <-ctx.Done():t.Fatalf("missing final event: calls=%d invalid=%d",len(calls),len(invalid))}
+             if !tc.valid {
+               if len(calls)!=0||len(invalid)!=1 {t.Fatalf("invalid input: calls=%d error events=%d",len(calls),len(invalid))}
+               t.Log("invalid input rejected before tools/call")
+               return
+             }
+             if len(calls)!=1 {t.Fatalf("got %d calls",len(calls))}
+             got:=<-calls
+             want:=tc.args
+             if want=="" {want="{}"}
+             if tc.name=="duplicate" {want=`{"id":9007199254740993}`}
+             t.Logf("MCP_WIRE %s expected=%s received=%s",tc.name,want,got)
+             if got!=want {t.Errorf("wire argument mismatch for %s",tc.name)}
+            })
+           }
+          }
+          GO
+          set -o pipefail
+          result=0
+          pnpm nx exec --projects=runtime-go -- go -C "$PWD/packages/runtime-go" test -timeout 80s -count=1 -v -run '^(TestPublicAgentMCPWire|TestMCPToolCallPreservesIntegerArguments)$' . | tee "$RUNNER_TEMP/probe.log" || result=$?
+          test "$result" = 0
+          for case_name in small large nested overflow shadow_overflow duplicate trailing array empty; do
+            grep -F -- "--- PASS: TestPublicAgentMCPWire/$case_name" "$RUNNER_TEMP/probe.log"
+          done
+          grep -F -- '--- PASS: TestMCPToolCallPreservesIntegerArguments' "$RUNNER_TEMP/probe.log"

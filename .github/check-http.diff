@@ -1,0 +1,63 @@
+diff --git a/packages/runtime-go/mcp.go b/packages/runtime-go/mcp.go
+index 2efbe142ba9c9bf0ee2ead0851c6ccc0b4171b06..597a17eb836c452834e066eb3f740325d781fb4d 100644
+--- a/packages/runtime-go/mcp.go
++++ b/packages/runtime-go/mcp.go
+@@ -272,9 +272,12 @@ func (a *uiAgent) discover(ctx context.Context, input map[string]any) (map[strin
+ func (a *uiAgent) executeCall(ctx context.Context, id string, call *mcpCall, emit func(Event) error) error {
+ 	args := map[string]any{}
+ 	if call.args != "" {
+-		dec := json.NewDecoder(strings.NewReader(call.args))
+-		dec.UseNumber() // Keep integer IDs exact when the arguments are sent to tools/call.
+-		if dec.Decode(&args) != nil || dec.Decode(new(json.RawMessage)) != io.EOF {
++		// Validate the whole object with the same numeric limits as the event publisher
++		// before calling the tool. Decode again with UseNumber to keep integer IDs exact.
++		raw := []byte(call.args)
++		dec := json.NewDecoder(bytes.NewReader(raw))
++		dec.UseNumber()
++		if json.Unmarshal(raw, &args) != nil || dec.Decode(&args) != nil {
+ 			return emit(Event{"type": "TOOL_CALL_RESULT", "toolCallId": id, "messageId": uuid(), "content": `{"error":"Invalid MCP tool arguments"}`})
+ 		}
+ 	}
+diff --git a/packages/runtime-go/mcp_test.go b/packages/runtime-go/mcp_test.go
+index c333577927494d6dc0a74ac794c2f54f45ece236..42bf70b7b7f431e244e4612ee7db81807d760599 100644
+--- a/packages/runtime-go/mcp_test.go
++++ b/packages/runtime-go/mcp_test.go
+@@ -108,13 +108,15 @@ func TestMCPToolCallPreservesIntegerArguments(t *testing.T) {
+ 		t.Fatal("missing tools/call")
+ 	}
+ 
+-	call.args += `{}`
+-	var invalid bool
+-	err := (&uiAgent{}).executeCall(t.Context(), "id", call, func(e Event) error {
+-		invalid = e["content"] == `{"error":"Invalid MCP tool arguments"}`
+-		return nil
+-	})
+-	if err != nil || !invalid || len(calls) != 0 {
+-		t.Fatalf("trailing JSON: invalid=%v calls=%d err=%v", invalid, len(calls), err)
++	for _, invalidArgs := range []string{`{"id":1}{}`, `{"filter":[{"order_id":1e309}]}`} {
++		call.args = invalidArgs
++		var invalid bool
++		err := (&uiAgent{}).executeCall(t.Context(), "id", call, func(e Event) error {
++			invalid = e["content"] == `{"error":"Invalid MCP tool arguments"}`
++			return nil
++		})
++		if err != nil || !invalid || len(calls) != 0 {
++			t.Fatalf("args %s: invalid=%v calls=%d err=%v", invalidArgs, invalid, len(calls), err)
++		}
+ 	}
+ }
+diff --git a/tools/runtime-conformance/REGRESSIONS.md b/tools/runtime-conformance/REGRESSIONS.md
+index 4162be96b708d0c723d9355b7592ac5019e0b30e..7df87012d90ac63b727a914dafc753630405b45d 100644
+--- a/tools/runtime-conformance/REGRESSIONS.md
++++ b/tools/runtime-conformance/REGRESSIONS.md
+@@ -14,7 +14,9 @@ pnpm nx exec --projects=runtime-go -- go -C "$PWD/packages/runtime-go" test -run
+ 
+ Before the fix, `tools/call` sent order ID `9007199254740992` for the requested
+ `9007199254740993`. With the fix, the loopback server receives the exact ID.
+-The assertion covers the outgoing request to the tool.
++The first revision accepted `1e309` and dispatched the tool before the event
++publisher rejected the snapshot. The regression also checks that an out-of-range
++number inside an array and a second JSON value are rejected before dispatch.
+ 
+ ## Agent event identity
+ 
