@@ -1,0 +1,120 @@
+diff --git a/packages/runtime-go/README.md b/packages/runtime-go/README.md
+index 7aa1b543e747521d1ffecfa837b10636125354a5..211e3ff1a20cadbb63e54dc36d83b28b05ad13cf 100644
+--- a/packages/runtime-go/README.md
++++ b/packages/runtime-go/README.md
+@@ -380,6 +380,8 @@ MCPApps: &copilotkit.MCPAppsConfig{
+ MCP Apps uses Streamable HTTP. Server registrations control endpoint URLs,
+ headers, and optional agent scope. Credentials do not enter browser activity
+ events. The runtime discovers UI tools, handles calls, and closes each session.
++When an agent supplies a large integer ID in its tool arguments, the Go runtime
++preserves the number in the outgoing MCP `tools/call` request.
+ Iframe requests can call tools, read resources, send message notifications, or
+ ping configured servers. They bypass the agent.
+ 
+diff --git a/packages/runtime-go/mcp.go b/packages/runtime-go/mcp.go
+index db81f85f3f59e15d27848e939a71c941d6e65f7b..2efbe142ba9c9bf0ee2ead0851c6ccc0b4171b06 100644
+--- a/packages/runtime-go/mcp.go
++++ b/packages/runtime-go/mcp.go
+@@ -271,8 +271,12 @@ func (a *uiAgent) discover(ctx context.Context, input map[string]any) (map[strin
+ }
+ func (a *uiAgent) executeCall(ctx context.Context, id string, call *mcpCall, emit func(Event) error) error {
+ 	args := map[string]any{}
+-	if call.args != "" && json.Unmarshal([]byte(call.args), &args) != nil {
+-		return emit(Event{"type": "TOOL_CALL_RESULT", "toolCallId": id, "messageId": uuid(), "content": `{"error":"Invalid MCP tool arguments"}`})
++	if call.args != "" {
++		dec := json.NewDecoder(strings.NewReader(call.args))
++		dec.UseNumber() // Keep integer IDs exact when the arguments are sent to tools/call.
++		if dec.Decode(&args) != nil || dec.Decode(new(json.RawMessage)) != io.EOF {
++			return emit(Event{"type": "TOOL_CALL_RESULT", "toolCallId": id, "messageId": uuid(), "content": `{"error":"Invalid MCP tool arguments"}`})
++		}
+ 	}
+ 	result, err := mcpRequest(ctx, call.tool.server, "tools/call", map[string]any{"name": call.tool.name, "arguments": args})
+ 	if err != nil {
+diff --git a/packages/runtime-go/mcp_test.go b/packages/runtime-go/mcp_test.go
+index dd7f57ee9d1937668e5fe0cc4695a0030103451f..c333577927494d6dc0a74ac794c2f54f45ece236 100644
+--- a/packages/runtime-go/mcp_test.go
++++ b/packages/runtime-go/mcp_test.go
+@@ -64,3 +64,57 @@ func TestMCPProxyRejectsUnconfiguredServerBeforeNetworkOrAgent(t *testing.T) {
+ 		t.Fatalf("called=%v events=%v", called, events)
+ 	}
+ }
++
++func TestMCPToolCallPreservesIntegerArguments(t *testing.T) {
++	calls := make(chan json.RawMessage, 1)
++	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		var req struct {
++			ID     int
++			Method string
++			Params struct{ Arguments json.RawMessage }
++		}
++		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
++			t.Error(err)
++			return
++		}
++		result := map[string]any{}
++		switch req.Method {
++		case "initialize":
++			result["protocolVersion"] = "2025-03-26"
++		case "notifications/initialized":
++			w.WriteHeader(http.StatusAccepted)
++			return
++		case "tools/call":
++			calls <- req.Params.Arguments
++			result["content"] = []any{}
++		default:
++			t.Errorf("unexpected method %q", req.Method)
++		}
++		json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result})
++	}))
++	defer server.Close()
++
++	tool := mcpTool{name: "lookup", server: MCPServer{Type: "http", URL: server.URL}}
++	call := &mcpCall{tool: tool, args: `{"order_id":9007199254740993}`}
++	if err := (&uiAgent{}).executeCall(t.Context(), "id", call, func(Event) error { return nil }); err != nil {
++		t.Fatal(err)
++	}
++	select {
++	case got := <-calls:
++		if string(got) != call.args {
++			t.Fatalf("tools/call arguments = %s, want %s", got, call.args)
++		}
++	default:
++		t.Fatal("missing tools/call")
++	}
++
++	call.args += `{}`
++	var invalid bool
++	err := (&uiAgent{}).executeCall(t.Context(), "id", call, func(e Event) error {
++		invalid = e["content"] == `{"error":"Invalid MCP tool arguments"}`
++		return nil
++	})
++	if err != nil || !invalid || len(calls) != 0 {
++		t.Fatalf("trailing JSON: invalid=%v calls=%d err=%v", invalid, len(calls), err)
++	}
++}
+diff --git a/tools/runtime-conformance/REGRESSIONS.md b/tools/runtime-conformance/REGRESSIONS.md
+index 525e4b7ec57f3eb5db26a9e5aa674dc477a6ebcf..4162be96b708d0c723d9355b7592ac5019e0b30e 100644
+--- a/tools/runtime-conformance/REGRESSIONS.md
++++ b/tools/runtime-conformance/REGRESSIONS.md
+@@ -1,5 +1,21 @@
+ # Shared regression evidence
+ 
++## Go MCP tool arguments
++
++Baseline: `b828c0336d1e498fe1407e1ad78489e079b46d75`.
++
++`TestMCPToolCallPreservesIntegerArguments` checks the JSON received by an MCP
++server. This Go-specific regression needs a native assertion because the shared
++JavaScript fixture parses the arguments into JavaScript numbers.
++
++```sh
++pnpm nx exec --projects=runtime-go -- go -C "$PWD/packages/runtime-go" test -run '^TestMCPToolCallPreservesIntegerArguments$' -v .
++```
++
++Before the fix, `tools/call` sent order ID `9007199254740992` for the requested
++`9007199254740993`. With the fix, the loopback server receives the exact ID.
++The assertion covers the outgoing request to the tool.
++
+ ## Agent event identity
+ 
+ Baseline: `d6de4ddd0f4ad09f4d0d07312cd07b945b519b54`.
