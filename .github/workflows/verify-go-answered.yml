@@ -1,0 +1,89 @@
+name: Verify Go MCP dispatch after an answered call
+on:
+  push:
+    branches: ['verify/answered-1231-*']
+permissions:
+  contents: read
+env:
+  NX_DAEMON: "false"
+  NX_NO_CLOUD: "true"
+  NX_TUI: "false"
+  NX_INTERACTIVE: "false"
+  NX_SKIP_NX_CACHE: "true"
+  CI: "true"
+jobs:
+  go:
+    if: github.repository == 'po-et/CopilotKit'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 28
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          clean: false
+          fetch-depth: 3
+          persist-credentials: false
+          sparse-checkout: |
+            packages
+            .github
+            patches
+            tools/runtime-conformance
+            scripts
+      - name: Run against an exact revision
+        run: |
+          cp .github/answered-probe.go "$RUNNER_TEMP/probe.go"
+          cp .github/history-test.go "$RUNNER_TEMP/history.go"
+          cp .github/candidate.diff "$RUNNER_TEMP/change.diff"
+          git switch --detach HEAD^
+          git apply --index "$RUNNER_TEMP/change.diff"
+          git diff --cached --check
+          git write-tree
+          test "$(git write-tree)" = '462ea19db0b4777c4cd982b69caa3b282f3ed045'
+          git rev-parse HEAD 'HEAD^{tree}'
+          test "$(git rev-parse HEAD)" = "f3063f350872357d947bebbdd51d9d8d47265eb6"
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '22.x'
+          package-manager-cache: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: packages/runtime-go/go.mod
+          cache: false
+      - name: Install dependencies for the Go socket suite on the runner
+        run: |
+          pnpm install --frozen-lockfile --filter CopilotKit --filter @copilotkit/runtime-go --filter runtime-conformance...
+          go -C packages/runtime-go mod download
+      - name: Verify Go package, formatting and race suite
+        run: |
+          pnpm nx run-many -t test,lint,build -p runtime-go
+          git diff --exit-code
+          test "$(git write-tree)" = '462ea19db0b4777c4cd982b69caa3b282f3ed045'
+      - name: Verify the existing native regression with prior results
+        run: |
+          pnpm nx exec --projects=runtime-go -- go -C "$PWD/packages/runtime-go" test -count=1 -run '^TestMCPArgumentsNeverComeFromTheHistory$' .
+      - name: Build the frontend contract dependencies
+        run: pnpm nx run-many -t build -p @copilotkit/runtime,@copilotkit/core --parallel=1
+      - name: Validate shared harness
+        run: pnpm nx run-many -t test,lint -p runtime-conformance
+      - name: Build the real Go platform driver
+        run: pnpm nx exec --projects=runtime-go -- go -C "$PWD/packages/runtime-go" build -o "$RUNNER_TEMP/runtime-go-conformance" ./cmd/conformance
+      - name: Exercise the Go driver with the shared socket suite
+        run: pnpm nx run runtime-conformance:conformance -- -- "$RUNNER_TEMP/runtime-go-conformance"
+      - name: Check actual tools/call dispatch and runner events
+        run: |
+          cp "$RUNNER_TEMP/probe.go" packages/runtime-go/history_wire_probe_test.go
+          cmp "$RUNNER_TEMP/history.go" packages/runtime-go/mcp_current_run_test.go
+          set -o pipefail
+          rc=0
+          pnpm nx exec --projects=runtime-go -- go -C "$PWD/packages/runtime-go" test -count=1 -v -run '^(TestPublicAgentAnsweredCall|TestMCPArgumentsNeverComeFromTheHistory)$' . | tee "$RUNNER_TEMP/probe.log" || rc=$?
+          grep 'PUBLIC_MCP' "$RUNNER_TEMP/probe.log"
+          for tc in still_pending fresh_id unrelated_result; do
+            grep -F -- "--- PASS: TestPublicAgentAnsweredCall/$tc" "$RUNNER_TEMP/probe.log"
+          done
+          test "$rc" = 0
+          for tc in already_answered already_answered_empty; do
+            grep -F -- "PUBLIC_MCP $tc tools/call=0 results=0 snapshots=0 expected=0" "$RUNNER_TEMP/probe.log"
+          done
+          grep -F -- '--- PASS: TestMCPArgumentsNeverComeFromTheHistory/already_answered_in_history' "$RUNNER_TEMP/probe.log"
+          git diff --exit-code
+          test "$(git write-tree)" = '462ea19db0b4777c4cd982b69caa3b282f3ed045'
