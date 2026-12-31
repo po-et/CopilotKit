@@ -1,0 +1,69 @@
+diff --git a/tools/runtime-conformance/REGRESSIONS.md b/tools/runtime-conformance/REGRESSIONS.md
+index 2dc039916315779aa6f9cd523474a4f8efbdedae..aa337789e7552e8809cc732d10bad4ceebf648ba 100644
+--- a/tools/runtime-conformance/REGRESSIONS.md
++++ b/tools/runtime-conformance/REGRESSIONS.md
+@@ -413,3 +413,9 @@ pnpm nx exec --projects=runtime-go -- go -C "$PWD/packages/runtime-go" test -cou
+ 
+ This checks the Go implementation with a loopback MCP server. It does not
+ establish exactly-once delivery across gateway retries.
++
++The shared case `mcp-apps.skip-answered-call` repeats the answered call and
++issues a fresh one in the same run. At the same baseline the server received
++both First and Next. With the fix it receives only Next and the runtime emits
++only the fresh tool result. Run the case against the built Go driver with
++`node tools/runtime-conformance/run.mjs --filter mcp-apps.skip-answered-call -- "$RUNNER_TEMP/runtime-go-conformance"`.
+diff --git a/tools/runtime-conformance/ui-cases.mjs b/tools/runtime-conformance/ui-cases.mjs
+index 25403910801bd93f72dc7705d579556b94687279..ef5c23702a296cbf1aca125671ad79605ed184be 100644
+--- a/tools/runtime-conformance/ui-cases.mjs
++++ b/tools/runtime-conformance/ui-cases.mjs
+@@ -660,6 +660,50 @@ export const uiCases = [
+       );
+     },
+   },
++  {
++    id: "mcp-apps.skip-answered-call",
++    configuration: mcpConfiguration,
++    async run(context) {
++      const { platform } = context;
++      const args = '{"title":"First"}';
++      const replay = toolStream("show_card", [args], "answered");
++      const fresh = toolStream("show_card", ['{"title":"Next"}'], "fresh");
++      platform.faults.agentEvents = (request) => [
++        ...replay(request).slice(0, -1),
++        ...fresh(request).slice(1),
++      ];
++      const body = input();
++      body.messages.unshift(
++        {
++          id: randomUUID(),
++          role: "assistant",
++          toolCalls: [
++            {
++              id: "answered",
++              type: "function",
++              function: { name: "show_card", arguments: args },
++            },
++          ],
++        },
++        {
++          id: randomUUID(),
++          role: "tool",
++          toolCallId: "answered",
++          content: "Card: First",
++        },
++      );
++
++      const events = await runAndWait(context, body);
++      assert.deepEqual(platform.mcpCalls, [{ title: "Next" }]);
++      assert.deepEqual(
++        events
++          .filter((event) => event.type === "TOOL_CALL_RESULT")
++          .map((event) => event.toolCallId),
++        ["fresh"],
++      );
++      assert.equal(events.at(-1).type, "RUN_FINISHED");
++    },
++  },
+   {
+     id: "mcp-apps.discover-execute-and-persist",
+     configuration: mcpConfiguration,
