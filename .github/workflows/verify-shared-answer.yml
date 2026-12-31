@@ -1,0 +1,63 @@
+name: Check shared answered MCP call
+on:
+  push:
+    branches: ['verify/shared-answer-1231-*']
+permissions:
+  contents: read
+env:
+  NX_DAEMON: "false"
+  NX_NO_CLOUD: "true"
+  NX_TUI: "false"
+  NX_INTERACTIVE: "false"
+  NX_SKIP_NX_CACHE: "true"
+  CI: "true"
+jobs:
+  go:
+    if: github.repository == 'po-et/CopilotKit'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 28
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          clean: false
+          fetch-depth: 3
+          persist-credentials: false
+          sparse-checkout: |
+            packages
+            .github
+            patches
+            tools/runtime-conformance
+            scripts
+      - name: Run against an exact revision
+        run: |
+          cp .github/ui-cases.mjs "$RUNNER_TEMP/cases.mjs"
+          git switch --detach HEAD^
+          cp "$RUNNER_TEMP/cases.mjs" tools/runtime-conformance/ui-cases.mjs
+          git rev-parse HEAD 'HEAD^{tree}'
+          test "$(git rev-parse HEAD)" = "f3063f350872357d947bebbdd51d9d8d47265eb6"
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '22.x'
+          package-manager-cache: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: packages/runtime-go/go.mod
+          cache: false
+      - name: Install dependencies for the Go socket suite on the runner
+        run: |
+          pnpm install --frozen-lockfile --filter CopilotKit --filter @copilotkit/runtime-go --filter runtime-conformance...
+          go -C packages/runtime-go mod download
+      - name: Build the frontend contract dependencies
+        run: pnpm nx run-many -t build -p @copilotkit/runtime,@copilotkit/core --parallel=1
+      - name: Build the real Go platform driver
+        run: pnpm nx exec --projects=runtime-go -- go -C "$PWD/packages/runtime-go" build -o "$RUNNER_TEMP/runtime-go-conformance" ./cmd/conformance
+      - name: Expect the extra MCP dispatch on the unmodified Go implementation
+        run: |
+          set -o pipefail
+          rc=0
+          node tools/runtime-conformance/run.mjs --filter mcp-apps.skip-answered-call -- "$RUNNER_TEMP/runtime-go-conformance" 2>&1 | tee "$RUNNER_TEMP/red.log" || rc=$?
+          test "$rc" != 0
+          grep -F 'mcp-apps.skip-answered-call' "$RUNNER_TEMP/red.log"
+          grep -F 'First' "$RUNNER_TEMP/red.log"
+          grep -F 'Next' "$RUNNER_TEMP/red.log"
