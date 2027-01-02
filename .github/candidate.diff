@@ -1,0 +1,126 @@
+diff --git a/packages/runtime-go/README.md b/packages/runtime-go/README.md
+index bb19cb1d7e8e8fc634851346b6b98e3f19fb6999..5cab0e2631b5ba88c1b5172daf77e9e83d60fd5d 100644
+--- a/packages/runtime-go/README.md
++++ b/packages/runtime-go/README.md
+@@ -384,6 +384,9 @@ Iframe requests can call tools, read resources, send message notifications, or
+ ping configured servers. They bypass the agent.
+ For agent runs, the runtime executes only calls issued in the current run, after that run succeeds. An earlier call that the agent starts again without its arguments stays open with a warning; arguments never come from the message history.
+ 
++If initialization fails after the server assigns a session ID, the runtime
++also attempts to close it before returning the initialization error.
++
+ Gateway replay preserves runtime events. It does not undo or deduplicate
+ external MCP side effects. Design side-effecting tools for safe retries.
+ 
+diff --git a/packages/runtime-go/mcp.go b/packages/runtime-go/mcp.go
+index db81f85f3f59e15d27848e939a71c941d6e65f7b..b6e741a4ef0544d3864d572fa746ee0cb69c2c2b 100644
+--- a/packages/runtime-go/mcp.go
++++ b/packages/runtime-go/mcp.go
+@@ -160,6 +160,8 @@ func newMCPSession(ctx context.Context, server MCPServer) (*mcpSession, error) {
+ 	s := &mcpSession{server: server, version: "2025-03-26", client: &http.Client{Timeout: 30 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+ 	result, err := s.request(ctx, "initialize", map[string]any{"protocolVersion": s.version, "clientInfo": map[string]any{"name": "copilotkit-runtime-go", "version": "0.1.0"}, "capabilities": map[string]any{"extensions": map[string]any{"io.modelcontextprotocol/ui": map[string]any{"mimeTypes": []string{"text/html;profile=mcp-app"}}}}}, false)
+ 	if err != nil {
++		// request records the session ID before it reads the response body.
++		s.close()
+ 		return nil, err
+ 	}
+ 	version := str(object(result)["protocolVersion"])
+@@ -167,6 +169,7 @@ func newMCPSession(ctx context.Context, server MCPServer) (*mcpSession, error) {
+ 	case "2024-11-05", "2025-03-26", "2025-06-18":
+ 		s.version = version
+ 	default:
++		s.close()
+ 		return nil, errors.New("unsupported MCP protocol version")
+ 	}
+ 	if _, err = s.request(ctx, "notifications/initialized", nil, true); err != nil {
+diff --git a/packages/runtime-go/mcp_test.go b/packages/runtime-go/mcp_test.go
+index dd7f57ee9d1937668e5fe0cc4695a0030103451f..33bd807bee2c7c1eaf10e5d367ebddadeccf6714 100644
+--- a/packages/runtime-go/mcp_test.go
++++ b/packages/runtime-go/mcp_test.go
+@@ -5,6 +5,7 @@ import (
+ 	"encoding/json"
+ 	"net/http"
+ 	"net/http/httptest"
++	"sync/atomic"
+ 	"testing"
+ )
+ 
+@@ -52,6 +53,50 @@ func TestMCPSessionCarriesServerAuthenticationAndNegotiatedSession(t *testing.T)
+ 		t.Fatal(methods)
+ 	}
+ }
++
++// A 2xx response can carry a session ID even if initialization fails.
++func TestMCPInitializeFailureReleasesAllocatedSession(t *testing.T) {
++	for _, tc := range []struct {
++		name, session, body, wantError string
++	}{
++		{"truncated", "allocated", `{"jsonrpc":"2.0","id":1,`, "invalid MCP JSON response"},
++		{"unsupported", "allocated", `{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"unknown"}}`, "unsupported MCP protocol version"},
++		{"no session", "", `{`, "invalid MCP JSON response"},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			var deletes atomic.Int32
++			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++				if r.Method == http.MethodDelete {
++					deletes.Add(1)
++					if r.Header.Get("Mcp-Session-Id") != tc.session {
++						t.Error("wrong session ID on DELETE")
++					}
++					// A rejected cleanup must not mask the initialization error.
++					w.WriteHeader(http.StatusMethodNotAllowed)
++					return
++				}
++				if tc.session != "" {
++					w.Header().Set("Mcp-Session-Id", tc.session)
++				}
++				w.Write([]byte(tc.body))
++			}))
++			defer server.Close()
++
++			_, err := newMCPSession(t.Context(), MCPServer{Type: "http", URL: server.URL})
++			if err == nil || err.Error() != tc.wantError {
++				t.Fatalf("got %v, want %q", err, tc.wantError)
++			}
++			var want int32
++			if tc.session != "" {
++				want = 1
++			}
++			if got := deletes.Load(); got != want {
++				t.Fatalf("got %d DELETE requests, want %d", got, want)
++			}
++		})
++	}
++}
++
+ func TestMCPProxyRejectsUnconfiguredServerBeforeNetworkOrAgent(t *testing.T) {
+ 	called := false
+ 	agent := &uiAgent{next: agentFunc(func(context.Context, map[string]any, func(Event) error) error { called = true; return nil })}
+diff --git a/tools/runtime-conformance/REGRESSIONS.md b/tools/runtime-conformance/REGRESSIONS.md
+index 525e4b7ec57f3eb5db26a9e5aa674dc477a6ebcf..f77736e37123b82af3e0b74bacd0627502a50a54 100644
+--- a/tools/runtime-conformance/REGRESSIONS.md
++++ b/tools/runtime-conformance/REGRESSIONS.md
+@@ -221,6 +221,23 @@ is deterministic. Both packed libraries contain net8.0 assemblies. CI installs
+ .NET 8 and runs the same tests and complete shared suite. This does not prove
+ hosted-model, browser, or deployed-platform behavior.
+ 
++## Go MCP Apps: initialization fails after session allocation
++
++At `79ab31c386b10ab7cd5a6a473f74da95e50fee06` a truncated JSON response
++or an unsupported protocol version left an allocated session open. The Go
++transport test reported `got 0 DELETE requests, want 1` for both cases. It
++also checks that a 405 on cleanup preserves the original error and that no
++DELETE is sent without a session ID.
++
++```sh
++pnpm nx exec --projects=runtime-go -- go -C "$PWD/packages/runtime-go" test -count=1 -run '^TestMCPInitializeFailureReleasesAllocatedSession$' .
++```
++
++The test passes when the two early returns use the same bounded close as
++the notification failure path. This native test injects wire failures below
++the shared suite's successful session teardown check. It uses a loopback
++HTTP server and does not require a deployed Intelligence service.
++
+ ## MCP model visibility and account selection
+ 
+ Baseline: `f2926a54e3c0b2140b95c3bd984c1ac6c0d96649`.
